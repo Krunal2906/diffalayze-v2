@@ -69,10 +69,10 @@ class ModelPurpose:
 
 # Default model assignments per purpose (overridden by env vars)
 _PURPOSE_DEFAULTS = {
-    ModelPurpose.SCORING: "local:DeepSeek V4",
-    ModelPurpose.ANALYSIS: "local:DeepSeek V4",
-    ModelPurpose.SYNTHESIS: "local:DeepSeek V4",
-    ModelPurpose.EVALUATION: "local:DeepSeek V4",
+    ModelPurpose.SCORING: "local:GLM5_teams",
+    ModelPurpose.ANALYSIS: "local:GLM5_teams",
+    ModelPurpose.SYNTHESIS: "local:GLM5_teams",
+    ModelPurpose.EVALUATION: "local:GLM5_teams",
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -148,10 +148,10 @@ def reset_cost_summary():
 # ─────────────────────────────────────────────────────────────────────────────
 
 LOCAL_PROVIDERS = [
-    {"env": "LOCAL_LLM_DEEPSEEK", "label": "Local/DeepSeek V4",  "priority": 1},
-    {"env": "LOCAL_LLM_CODER",    "label": "Local/Qwen Coder",   "priority": 2},
-    {"env": "LOCAL_LLM_GLM",      "label": "Local/GLM-5.1",     "priority": 3},
-    {"env": "LOCAL_LLM_LLAMA",    "label": "Local/Llama 3.3",   "priority": 4},
+    {"env": "LOCAL_LLM_GLM",      "label": "Local/GLM-5.1",     "priority": 1},
+    {"env": "LOCAL_LLM_CODER",    "label": "Local/Qwen Coder",  "priority": 2},
+    {"env": "LOCAL_LLM_LLAMA",    "label": "Local/Llama 3.3",   "priority": 3},
+    {"env": "LOCAL_LLM_DEEPSEEK", "label": "Local/DeepSeek V4", "priority": 4},
 ]
 
 

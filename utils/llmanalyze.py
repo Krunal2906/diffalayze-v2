@@ -46,6 +46,10 @@ VERBOSE = False
 MAX_CHARS_PER_CHUNK = 40_000
 SECURITY_SCORE_THRESHOLD = 0.5  # Functions scoring below this are skipped
 MAX_REFINEMENT_ITERATIONS = 3
+TIMEOUT_SCORING = 180           # Scoring call (one batch)
+TIMEOUT_ANALYSIS = 300          # Per-function deep analysis (5 min)
+TIMEOUT_SYNTHESIS = 300         # Final synthesis (5 min)
+TIMEOUT_EVALUATION = 180        # Structured evaluation
 
 
 def _load_dotenv():
@@ -246,7 +250,7 @@ def score_functions(
             model=MODEL,
             temperature=0.2,
             purpose=ModelPurpose.SCORING,
-            timeout=120,
+            timeout=TIMEOUT_SCORING,
         )
 
         if result and result.functions:
@@ -303,7 +307,7 @@ def analyze_single_doc(
                 backend=BACKEND, model=MODEL,
                 temperature=TEMPERATURE,
                 purpose=ModelPurpose.ANALYSIS,
-                timeout=120,
+                timeout=TIMEOUT_ANALYSIS,
             )
         except LlmError:
             raise
@@ -336,7 +340,7 @@ def analyze_single_doc(
                 backend=BACKEND, model=MODEL,
                 temperature=TEMPERATURE,
                 purpose=ModelPurpose.ANALYSIS,
-                timeout=120,
+                timeout=TIMEOUT_ANALYSIS,
             )
             chunk_analyses.append(f"### Part {ci}/{len(chunks)}\n\n{analysis}")
             print(f"    [SPLIT] Part {ci}/{len(chunks)} done ({len(analysis):,} chars)")
@@ -360,8 +364,8 @@ def analyze_single_doc(
              {"role": "user", "content": merge_prompt}],
             backend=BACKEND, model=MODEL,
             temperature=TEMPERATURE,
-            purpose=ModelPurpose.ANALYSIS,
-            timeout=120,
+                purpose=ModelPurpose.ANALYSIS,
+                timeout=TIMEOUT_ANALYSIS,
         )
         return final
     except LlmError:
@@ -527,7 +531,7 @@ def run_analysis(
             backend=BACKEND, model=MODEL,
             temperature=TEMPERATURE,
             purpose=ModelPurpose.SYNTHESIS,
-            timeout=180,
+            timeout=TIMEOUT_SYNTHESIS,
         )
     except Exception as e:
         print(f"  [WARN] Synthesis failed: {e}")
@@ -549,7 +553,7 @@ def run_analysis(
             model=MODEL,
             temperature=0.2,
             purpose=ModelPurpose.EVALUATION,
-            timeout=120,
+            timeout=TIMEOUT_EVALUATION,
         )
     except Exception as e:
         print(f"  [WARN] Evaluation failed: {e}")
@@ -613,7 +617,7 @@ def run_analysis(
                     model=model_name,
                     temperature=TEMPERATURE,
                     purpose=ModelPurpose.SYNTHESIS,
-                    timeout=180,
+                    timeout=TIMEOUT_SYNTHESIS,
                 )
                 eval_output.write_text(eval_final, encoding="utf-8")
                 print(f"  [EVAL] Saved: {eval_output}")
