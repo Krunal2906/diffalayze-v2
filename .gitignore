@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+venv/
+.env
+
+# Editor/IDE
+*.swp
+*.swo
+*.log
+.idea/
+.vscode/
+
+# Project specific
+targets/*/
+!targets/.gitkeep
+*.json.gz
+analysis_cache.json
+analysis.md
+analysis_*.md
+
+# Ghidriff output (regeneratable)
+ghidriff_output/
+archive/
