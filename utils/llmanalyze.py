@@ -203,6 +203,8 @@ def score_functions(
     """Score each function's security relevance using a fast/cheap model.
 
     Returns dict of {filename: score}.
+    Uses batched scoring (5-8 functions per call) with a plain-JSON fallback
+    if structured output parsing fails.
     """
     print(f"\n  [*] Stage 1: Scoring {len(md_files)} functions for security relevance...")
 
@@ -217,31 +219,64 @@ def score_functions(
     sys_prompt = fill_prompt_template(prompts["scoring"]["system"], context)
     usr_prompt = fill_prompt_template(prompts["scoring"]["user"], context)
 
-    # Build a compact summary of each function for the scoring call
-    summaries = []
-    for md_path in md_files:
-        md_text = md_path.read_text(encoding="utf-8", errors="replace")
-        # Take first 500 chars as a summary
-        summary = md_text[:500].strip()
-        summaries.append(f"--- {md_path.name} ---\n{summary}\n")
+    # Score in batches of BATCH_SIZE to improve accuracy
+    BATCH_SIZE = 8
+    all_scores: Dict[str, float] = {}
 
-    all_summaries = "\n".join(summaries)
+    for batch_start in range(0, len(md_files), BATCH_SIZE):
+        batch = md_files[batch_start:batch_start + BATCH_SIZE]
+        batch_num = batch_start // BATCH_SIZE + 1
+        total_batches = (len(md_files) + BATCH_SIZE - 1) // BATCH_SIZE
+        print(f"  [*] Scoring batch {batch_num}/{total_batches} ({len(batch)} functions)...")
 
-    # If too large, split into chunks
-    if len(all_summaries) > MAX_CHARS_PER_CHUNK:
-        # Just use filenames + first 100 chars each
+        # Build compact summaries for this batch
         summaries = []
-        for md_path in md_files:
+        for md_path in batch:
             md_text = md_path.read_text(encoding="utf-8", errors="replace")
-            summary = md_text[:200].strip()
+            # Take first 500 chars as a summary
+            summary = md_text[:500].strip()
             summaries.append(f"--- {md_path.name} ---\n{summary}\n")
+
         all_summaries = "\n".join(summaries)
 
-    messages = [
-        {"role": "system", "content": sys_prompt},
-        {"role": "user", "content": f"{usr_prompt}\n\n{all_summaries}"},
-    ]
+        messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": f"{usr_prompt}\n\n{all_summaries}"},
+        ]
 
+        # Try 1: Structured output (Pydantic schema)
+        batch_scores = _try_structured_scoring(messages, batch, context)
+        if batch_scores is not None:
+            all_scores.update(batch_scores)
+            continue
+
+        # Try 2: Plain JSON fallback (more reliable with local models)
+        batch_scores = _try_json_scoring(messages, batch)
+        if batch_scores is not None:
+            all_scores.update(batch_scores)
+            continue
+
+        # Try 3: Per-function individual scoring (most reliable, slowest)
+        print(f"  [!] Batch scoring failed — scoring functions individually")
+        for md_path in batch:
+            score = _score_single_function(md_path, sys_prompt, usr_prompt, context)
+            all_scores[md_path.name] = score
+
+    # Cache all scores
+    cache[scores_key] = all_scores
+    save_cache(cache, cache_path)
+
+    high = sum(1 for s in all_scores.values() if s >= SECURITY_SCORE_THRESHOLD)
+    print(f"  [+] Scored {len(all_scores)} functions: {high} above threshold ({SECURITY_SCORE_THRESHOLD})")
+    return all_scores
+
+
+def _try_structured_scoring(
+    messages: List[Dict],
+    batch: List[Path],
+    context: Dict[str, str],
+) -> Optional[Dict[str, float]]:
+    """Try scoring with structured output (Pydantic schema). Returns None on failure."""
     try:
         result = call_llm_structured(
             messages,
@@ -255,32 +290,136 @@ def score_functions(
 
         if result and result.functions:
             scores = {}
+            matched = 0
             for func_score in result.functions:
-                # Match by function name in filename
-                for md_path in md_files:
+                for md_path in batch:
                     if func_score.name in md_path.name or md_path.stem.endswith(func_score.name):
                         scores[md_path.name] = func_score.score
+                        matched += 1
                         break
 
-            # Fill in any missing scores with 0.5 (uncertain)
-            for md_path in md_files:
+            # Fill unmatched with 0.5
+            for md_path in batch:
                 if md_path.name not in scores:
                     scores[md_path.name] = 0.5
 
-            # Cache scores
-            cache[scores_key] = scores
-            save_cache(cache, cache_path)
-
-            high = sum(1 for s in scores.values() if s >= SECURITY_SCORE_THRESHOLD)
-            print(f"  [+] Scored {len(scores)} functions: {high} above threshold ({SECURITY_SCORE_THRESHOLD})")
-            return scores
+            if matched > 0:
+                print(f"  [+] Structured scoring: matched {matched}/{len(batch)} functions")
+                return scores
+            else:
+                print(f"  [!] Structured scoring: 0 matches — falling back")
+                return None
 
     except Exception as e:
-        print(f"  [!] Scoring failed: {e}")
+        print(f"  [!] Structured scoring failed: {e}")
+        return None
 
-    # Fallback: score everything at 0.5 (will all be analyzed)
-    print(f"  [!] Using default scores (all 0.5)")
-    return {md_path.name: 0.5 for md_path in md_files}
+
+def _try_json_scoring(
+    messages: List[Dict],
+    batch: List[Path],
+) -> Optional[Dict[str, float]]:
+    """Fallback: score via plain JSON output (no Pydantic schema enforcement)."""
+    # Inject explicit JSON instruction
+    modified = list(messages)
+    json_instruction = (
+        "\n\nIMPORTANT: Respond with ONLY a JSON array. Each element must have "
+        "\"name\" (the function name) and \"score\" (0.0-1.0 float). "
+        "No markdown, no explanation, just the JSON array.\n"
+        "Example: [{\"name\": \"ExtendMetadataBlockDescriptor\", \"score\": 0.9}]"
+    )
+    for i, msg in enumerate(modified):
+        if msg.get("role") == "user":
+            modified[i] = {"role": "user", "content": msg["content"] + json_instruction}
+            break
+
+    try:
+        text = call_llm(
+            modified,
+            backend=BACKEND,
+            model=MODEL,
+            temperature=0.2,
+            purpose=ModelPurpose.SCORING,
+            timeout=TIMEOUT_SCORING,
+        )
+
+        # Try to parse JSON from the response
+        import re
+        json_match = re.search(r'\[.*\]', text, re.DOTALL)
+        if not json_match:
+            print(f"  [!] JSON fallback: no array found in response")
+            return None
+
+        parsed = json.loads(json_match.group())
+        if not isinstance(parsed, list):
+            return None
+
+        scores = {}
+        for item in parsed:
+            if isinstance(item, dict) and "name" in item and "score" in item:
+                name = item["name"]
+                score = float(item["score"])
+                score = max(0.0, min(1.0, score))  # Clamp
+                for md_path in batch:
+                    if name in md_path.name or md_path.stem.endswith(name):
+                        scores[md_path.name] = score
+                        break
+
+        for md_path in batch:
+            if md_path.name not in scores:
+                scores[md_path.name] = 0.5
+
+        matched = len([s for s in scores.values() if s != 0.5])
+        print(f"  [+] JSON fallback scoring: matched {matched}/{len(batch)} functions")
+        return scores
+
+    except Exception as e:
+        print(f"  [!] JSON fallback scoring failed: {e}")
+        return None
+
+
+def _score_single_function(
+    md_path: Path,
+    sys_prompt: str,
+    usr_prompt: str,
+    context: Dict[str, str],
+) -> float:
+    """Score a single function individually. Returns a 0.0-1.0 score."""
+    md_text = md_path.read_text(encoding="utf-8", errors="replace")
+    summary = md_text[:800].strip()
+
+    prompt = (
+        f"{usr_prompt}\n\n"
+        f"Score this SINGLE function's security relevance (0.0-1.0):\n\n"
+        f"--- {md_path.name} ---\n{summary}\n\n"
+        f"Respond with ONLY a number between 0.0 and 1.0. Nothing else."
+    )
+
+    try:
+        text = call_llm(
+            [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": prompt},
+            ],
+            backend=BACKEND,
+            model=MODEL,
+            temperature=0.2,
+            purpose=ModelPurpose.SCORING,
+            timeout=60,
+        )
+        # Extract number from response
+        import re
+        match = re.search(r'(\d+\.?\d*)', text.strip())
+        if match:
+            score = float(match.group(1))
+            score = max(0.0, min(1.0, score))
+            print(f"  [+] Individual score for {md_path.name}: {score:.2f}")
+            return score
+    except Exception as e:
+        print(f"  [!] Individual scoring failed for {md_path.name}: {e}")
+
+    print(f"  [!] Default score for {md_path.name}: 0.50")
+    return 0.5
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -370,6 +509,116 @@ def analyze_single_doc(
         return final
     except LlmError:
         return merged
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PRIMARY FUNCTION IDENTIFICATION (new stage between Stage 2 and Stage 3)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _identify_primary_function(
+    good_analyses: Dict[str, str],
+    prompts: Dict[str, Dict[str, str]],
+    context: Dict[str, str],
+) -> str:
+    """Identify THE single function that is the actual bug fix (not hardening)."""
+    if not good_analyses:
+        return "unknown"
+
+    if "primary_ident" not in prompts:
+        # Fallback: use highest-scored function
+        return _fallback_primary(good_analyses)
+
+    ident_sys = fill_prompt_template(prompts["primary_ident"]["system"], context)
+    ident_usr = fill_prompt_template(prompts["primary_ident"]["user"], context)
+
+    # Build condensed input — first 1500 chars of each analysis
+    condensed = []
+    for k, v in good_analyses.items():
+        condensed.append(f"### {k}\n{v[:1500]}\n")
+    all_text = "\n---\n".join(condensed)
+
+    try:
+        result = call_llm(
+            [
+                {"role": "system", "content": ident_sys},
+                {"role": "user", "content": f"{ident_usr}\n\n{all_text[:60_000]}"},
+            ],
+            backend=BACKEND, model=MODEL,
+            temperature=0.2,
+            purpose=ModelPurpose.ANALYSIS,
+            timeout=TIMEOUT_ANALYSIS,
+        )
+
+        # Parse the response for PRIMARY_FUNCTION
+        import re
+        match = re.search(r'PRIMARY_FUNCTION:\s*(.+)', result)
+        if match:
+            func_name = match.group(1).strip()
+            # Verify it matches one of our analyzed functions
+            for k in good_analyses:
+                if func_name in k:
+                    return func_name
+            # Partial match
+            for k in good_analyses:
+                if any(word in k for word in func_name.split()) and len(func_name) > 3:
+                    return func_name
+            return func_name  # Return even if not exact match
+
+    except Exception as e:
+        print(f"  [!] Primary identification failed: {e}")
+
+    return _fallback_primary(good_analyses)
+
+
+def _fallback_primary(good_analyses: Dict[str, str]) -> str:
+    """Fallback: extract function name from the first analysis that mentions
+    'the bug' or 'vulnerability' most strongly."""
+    best_name = ""
+    best_score = -1
+
+    for k, v in good_analyses.items():
+        # Simple heuristic: count strong signal words
+        text_lower = v.lower()
+        score = 0
+        for signal in ["the bug", "the vulnerability", "root cause", "double free",
+                       "use-after-free", "the actual", "this is the"]:
+            if signal in text_lower:
+                score += 3
+        for signal in ["structural fix", "not defensive", "minimal change",
+                       "revert", "necessary and sufficient"]:
+            if signal in text_lower:
+                score += 5
+        for signal in ["feature flag", "defensive hardening", "additive"]:
+            if signal in text_lower:
+                score += 1  # These mentions could be about THIS function being defensive
+        if score > best_score:
+            best_score = score
+            best_name = k
+
+    # Extract function name from filename
+    if best_name:
+        # e.g. "clfs_xxx.sys-clfs_yyy.sys.ghidriff.ExtendMetadataBlockDescriptor.md"
+        parts = best_name.split(".ghidriff.")
+        if len(parts) >= 2:
+            return parts[-1].replace(".md", "")
+
+    return "unknown"
+
+
+def _strip_katex(text: str) -> str:
+    """Remove katex/LaTeX artifacts from LLM output."""
+    import re
+    # Remove <span class="katex">...</span> blocks
+    text = re.sub(r'<span\s+class="katex[^"]*">.*?</span>', '', text, flags=re.DOTALL)
+    # Remove <span class="katex-mathml">...</span> blocks
+    text = re.sub(r'<span\s+class="katex-mathml">.*?</span>', '', text, flags=re.DOTALL)
+    # Remove standalone $...$ math (but not currency)
+    text = re.sub(r'(?<!\w)\$([^$\n]+?)\$(?!\w)', r'\1', text)
+    # Remove $$...$$ blocks
+    text = re.sub(r'\$\$.*?\$\$', '', text, flags=re.DOTALL)
+    # Clean up leftover HTML tags
+    text = re.sub(r'</?span[^>]*>', '', text)
+    return text
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -502,20 +751,43 @@ def run_analysis(
 
     print(f"\n  Per-doc: {done} new, {retried} retried, {skipped} cached, {failed} failed")
 
-    # ── Stage 3: Final synthesis ──
-    print("\n  [*] Stage 3: Generating final synthesis report...")
+    # ── Stage 2.5: Primary Function Identification ──
+    print("\n  [*] Stage 2.5: Identifying primary vulnerability function...")
     good_analyses = {
         k: v["analysis"]
         for k, v in sorted(cache.items())
         if isinstance(v, dict) and is_good_entry(v)
     }
 
+    primary_function = _identify_primary_function(good_analyses, prompts, context)
+    context["primary_function"] = primary_function
+    print(f"  [+] Primary function: {primary_function}")
+
+    # ── Stage 3: Final synthesis ──
+    print("\n  [*] Stage 3: Generating final synthesis report...")
+
     if not good_analyses:
         print("  [FAIL] No good analyses to synthesize")
         return {"level": "NONE", "security_score": 0}
 
+    # Send only top-scored analyses to synthesis (max 5) to maintain focus
+    scored_analyses = []
+    for k, v in good_analyses.items():
+        entry = cache.get(k, {})
+        score_val = entry.get("score", 0.5) if isinstance(entry, dict) else 0.5
+        scored_analyses.append((k, v, score_val))
+    scored_analyses.sort(key=lambda x: x[2], reverse=True)
+
+    # Top 5 functions + ensure primary function is included
+    top_analyses = scored_analyses[:5]
+    top_names = {k for k, v, s in top_analyses}
+    for k, v, s in scored_analyses:
+        if primary_function and primary_function in k and k not in top_names:
+            top_analyses.append((k, v, s))
+            break
+
     all_text = "\n\n---\n\n".join(
-        f"### {k}\n\n{v}" for k, v in good_analyses.items()
+        f"### {k}\n\n{v}" for k, v, s in top_analyses
     )
 
     synth_in = all_text[:80_000]
@@ -533,6 +805,8 @@ def run_analysis(
             purpose=ModelPurpose.SYNTHESIS,
             timeout=TIMEOUT_SYNTHESIS,
         )
+        # Strip katex artifacts from output
+        final = _strip_katex(final)
     except Exception as e:
         print(f"  [WARN] Synthesis failed: {e}")
         final = f"Synthesis failed: {e}\n\nRaw analyses:\n\n{all_text}"

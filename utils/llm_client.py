@@ -180,8 +180,8 @@ def _call_local_model(
     messages: List[Dict[str, str]],
     temperature: float,
     timeout: int,
-) -> Tuple[str, bool]:
-    """Call one local gateway model. Returns (text, success). Never raises."""
+) -> Tuple[str, bool, int, int]:
+    """Call one local gateway model. Returns (text, success, input_tokens, output_tokens). Never raises."""
     label = provider["label"]
     model = provider["model"]
     base_url = provider["base_url"]
@@ -210,19 +210,19 @@ def _call_local_model(
 
         if resp.status_code in (401, 403):
             print(f"    [LLM] {label}: auth failed ({resp.status_code})")
-            return "", False
+            return "", False, 0, 0
 
         if resp.status_code == 429:
             print(f"    [LLM] {label}: rate limited — skip")
-            return "", False
+            return "", False, 0, 0
 
         if resp.status_code >= 500:
             print(f"    [LLM] {label}: server error {resp.status_code}")
-            return "", False
+            return "", False, 0, 0
 
         if resp.status_code >= 400:
             print(f"    [LLM] {label}: HTTP {resp.status_code}: {resp.text[:150]}")
-            return "", False
+            return "", False, 0, 0
 
         data = resp.json()
         text = _strip_think(_extract_text(data))
@@ -230,17 +230,17 @@ def _call_local_model(
         in_tok = usage.get("prompt_tokens", 0)
         out_tok = usage.get("completion_tokens", 0)
         print(f"    [LLM] {label}: OK in {elapsed:.1f}s ({len(text):,} chars, {in_tok}+{out_tok} tok)")
-        return text, True
+        return text, True, in_tok, out_tok
 
     except requests.exceptions.Timeout:
         print(f"    [LLM] {label}: timeout after {timeout}s")
-        return "", False
+        return "", False, 0, 0
     except requests.exceptions.ConnectionError:
         print(f"    [LLM] {label}: connection error")
-        return "", False
+        return "", False, 0, 0
     except Exception as e:
         print(f"    [LLM] {label}: unexpected error: {e}")
-        return "", False
+        return "", False, 0, 0
 
 
 def _call_local_roundrobin(
@@ -254,7 +254,7 @@ def _call_local_roundrobin(
         return "", False
 
     for provider in active:
-        text, ok = _call_local_model(provider, messages, temperature, timeout)
+        text, ok, _, _ = _call_local_model(provider, messages, temperature, timeout)
         if ok and text:
             return text, True
     return "", False
@@ -656,10 +656,10 @@ def call_llm(
                     local_providers = get_local_providers()
                     for p in local_providers:
                         if p["model"] == forced_model or p["label"].endswith(forced_model):
-                            text, ok = _call_local_model(p, messages, temperature, timeout)
+                            text, ok, in_tok, out_tok = _call_local_model(p, messages, temperature, timeout)
                             if ok and text:
                                 elapsed = time.time() - t0
-                                _track_call(p["label"], purpose, 0, 0, elapsed)
+                                _track_call(p["label"], purpose, in_tok, out_tok, elapsed)
                                 return text
                 elif forced_backend == "nvidia":
                     nvidia_providers = get_active_providers()
@@ -667,6 +667,8 @@ def call_llm(
                         if forced_model.lower() in p["model"].lower():
                             text, ok = _call_nvidia_model(p, messages, temperature, timeout)
                             if ok and text:
+                                elapsed = time.time() - t0
+                                _track_call(p["label"], purpose, 0, 0, elapsed)
                                 elapsed = time.time() - t0
                                 _track_call(p["label"], purpose, 0, 0, elapsed)
                                 return text

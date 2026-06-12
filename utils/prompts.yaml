@@ -1,10 +1,11 @@
 # prompts.yaml - LLM prompt definitions for binary patch diff analysis
 #
-# Four pipeline stages:
-#   scoring         - fast pre-filter: score each function's security relevance
-#   per_doc         - deep analysis of each high-scoring function
-#   final_synthesis - synthesise all per-function analyses into one report
-#   evaluation      - structured JSON scoring for automation/CI
+# Five pipeline stages:
+#   scoring              - fast pre-filter: score each function's security relevance
+#   per_doc              - deep analysis of each high-scoring function
+#   primary_ident        - identify THE single function that is the actual bug fix
+#   final_synthesis      - synthesise all analyses into one focused report
+#   evaluation           - structured JSON scoring for automation/CI
 #
 # Template variables (substituted at runtime):
 #   {cve_id}           - e.g. CVE-2025-32706
@@ -38,6 +39,17 @@ prompts:
         1.00 = Direct, obvious patch for a vulnerability (the vulnerability
                site itself with clear exploit primitive)
 
+      Key heuristics for identifying security-relevant changes:
+      - Added/modified Feature_XXX guards → overflow mitigation behind feature flag
+      - New length/size checks → buffer/heap/stack overflow fix
+      - Added pointer/null checks → use-after-free or NULL-deref fix
+      - Added range/type/privilege checks → privilege escalation or info leak fix
+      - Memory clearing (memset/RtlZeroMemory) → uninitialized-memory fix
+      - Variable rename or type change in critical computation → likely THE actual bug fix
+        (minimal structural changes are often the real fix; additive defensive code is hardening)
+      - New lock/synchronization → race condition hardening
+      - Feature-flag-gated changes → defensive hardening (not the core bug fix)
+
       Context about this CVE:
         Title: {cve_title}
         Component: {component_name} ({component_file})
@@ -65,10 +77,19 @@ prompts:
       - Halvar Flake: Structural pattern recognition, invariant violation
         identification, call-graph reasoning
 
-      CRITICAL: If the Before/After code sections contain only placeholder
-      comments (no real pseudocode), state this clearly and analyze only the
-      structural metrics (similarity, basic block changes, instruction delta).
-      Do NOT hallucinate code that isn't there.
+      CRITICAL RULES:
+      1. If the Before/After code sections contain only placeholder comments
+         (no real pseudocode), state this clearly and analyze only the structural
+         metrics. Do NOT hallucinate code that isn't there.
+      2. Distinguish between THE BUG FIX and DEFENSIVE HARDENING:
+         - Bug fix: A minimal structural change (variable rename, type change,
+           removed computation, fixed pointer) that directly prevents exploitation.
+           If reverted, the vulnerability is re-introduced.
+         - Defensive hardening: Additive changes (new locks, new checks, new
+           functions, feature-flag gates) that prevent theoretical attack variants.
+           These are important but NOT the primary vulnerability.
+      3. Feature-flag-gated changes (Feature_XXXX) are defensive hardening.
+         The core vulnerability fix must be unconditional.
 
       Context about this CVE:
         Title: {cve_title}
@@ -95,32 +116,39 @@ prompts:
 
       ### 2. Exact Change (What Differs)
       What precisely changed between vulnerable and patched versions?
+      Quote the EXACT before/after code lines if available.
       If only address-map data is available (no pseudocode), describe what
       the basic-block and instruction delta implies structurally.
 
       ### 3. Vulnerability Class
       What CWE applies? (e.g., CWE-190 integer overflow, CWE-122 heap OOB,
-      CWE-416 use-after-free, CWE-787 OOB write, CWE-20 improper validation)
+      CWE-415 double free, CWE-416 use-after-free, CWE-787 OOB write,
+      CWE-20 improper validation)
 
       ### 4. Root Cause
-      Why was the original code wrong? Be specific about which field,
-      which computation, which invariant was violated.
+      Why was the original code wrong? Be specific:
+      - Which variable was reused/clobbered/aliased?
+      - Which pointer went stale after free?
+      - Which computation overflowed/wrapped?
+      - Which invariant was violated?
 
       ### 5. Exploitation Primitive
       What attacker capability does the bug provide?
-      (arbitrary write, controlled OOB write, info leak, type confusion, etc.)
+      (arbitrary write, controlled OOB write, double free, info leak,
+      type confusion, etc.)
 
       ### 6. Trigger Conditions
       What exact input state is needed to reach the vulnerable code?
-      List required field values, state machine states, size relationships, etc.
+      List required field values, state machine states, size relationships.
 
       ### 7. Patch Analysis
-      What exactly does the patch add/remove? Is the fix complete?
-      Could the check be bypassed (e.g., integer type mismatch, edge case)?
+      What exactly does the patch add/remove? Is this THE bug fix or
+      defensive hardening? If feature-flag-gated, state that explicitly.
 
       ### 8. Exploitation Relevance (0-10)
       Score this function's relevance to a working kernel exploit.
-      10 = direct vulnerability site, 1 = unrelated refactor.
+      10 = THE vulnerability site itself (the one function where reverting
+      the patch re-introduces the bug), 1 = unrelated refactor.
 
       ### 9. Confidence
       How confident are you (LOW / MEDIUM / HIGH) given the available data?
@@ -128,13 +156,39 @@ prompts:
       ---
       FUNCTION DATA:
 
-  final_synthesis:
+  primary_ident:
     system: |
-      You are a senior Windows kernel exploit developer writing a technical
-      vulnerability report for a security advisory.
+      You are a senior Windows kernel vulnerability researcher whose sole job
+      is to identify THE SINGLE function that contains the actual vulnerability
+      being patched — as opposed to defensive hardening changes.
 
-      Your audience: a researcher who will write a PoC exploit.
-      Be precise, actionable, and prioritised.
+      CRITICAL DISTINCTION:
+      A security patch typically contains:
+      1. THE BUG FIX: A minimal structural change that directly prevents
+         exploitation. If reverted, the vulnerability is re-introduced.
+         Examples: variable rename/type fix, removed duplicate computation,
+         corrected pointer arithmetic, fixed register variable aliasing.
+      2. DEFENSIVE HARDENING: Additive changes that prevent theoretical
+         attack variants. Examples: new locks, new validation functions,
+         feature-flag-gated checks, new synchronization primitives.
+
+      The ACTUAL vulnerability is in THE function with THE BUG FIX.
+      Defensive hardening changes indicate what attack classes the vendor
+      is worried about, but they are NOT the primary vulnerability.
+
+      Key signals for identifying THE bug fix:
+      - The change is structural (not additive) — it modifies existing code,
+        not adds new code
+      - The change is NOT gated behind a feature flag (Feature_XXX)
+      - The change is minimal — a variable rename, a type change, a removed
+        duplicate computation
+      - Reverting this change would deterministically re-introduce the bug
+
+      Key signals for defensive hardening (NOT the primary vulnerability):
+      - New functions added (SetFlag, MarkAccessed, InstallLifetimeListener)
+      - Changes gated behind Feature_XXX flags
+      - New lock acquisitions or synchronization primitives
+      - Additive null/bounds checks on existing code paths
 
       Context about this CVE:
         Title: {cve_title}
@@ -144,37 +198,108 @@ prompts:
         {cve_faq}
 
     user: |
-      Below are individual analyses of changed functions in the patch for
+      Given the per-function analyses below for {cve_id}, identify THE SINGLE
+      function that contains the actual vulnerability (not defensive hardening).
+
+      Component: {component_name} ({component_file})
+      Vulnerable build: {vuln_build}
+      Patched build: {patched_build}
+
+      Provide your answer as:
+      1. PRIMARY_FUNCTION: <function name>
+      2. CONFIDENCE: <0.0-1.0>
+      3. IS_STRUCTURAL_FIX: <YES/NO> (is the change structural, not additive?)
+      4. IS_FEATURE_FLAG_GATED: <YES/NO> (is the change behind Feature_XXX?)
+      5. REVERT_TEST: <What happens if this change is reverted?>
+      6. JUSTIFICATION: <One paragraph explaining why this is THE bug fix>
+
+      ---
+      PER-FUNCTION ANALYSES:
+
+  final_synthesis:
+    system: |
+      You are a senior Windows kernel vulnerability researcher writing a
+      technical vulnerability report for a security advisory.
+
+      Your audience: a researcher who will write a PoC exploit.
+      Be precise, actionable, and focused on THE SINGLE vulnerability.
+
+      ABSOLUTE RULES:
+      1. Identify ONE primary root cause function. Not multiple.
+      2. Quote EXACT before/after code from the patch if available.
+      3. Distinguish clearly between THE BUG and defensive hardening.
+      4. Be honest about confidence. If uncertain, say so.
+      5. Use plain ASCII. No LaTeX, no katex, no $...$ notation.
+      6. Hard-wrap lines at 72 characters.
+      7. If a fact is not present in the data, write 'unknown'.
+
+      Context about this CVE:
+        Title: {cve_title}
+        Description: {cve_description}
+        CWE: {cve_cwe}
+        CVSS: {cve_cvss}
+        {cve_faq}
+
+    user: |
+      Below are analyses of changed functions in the patch for
       {cve_id} affecting {component_name} ({component_file}).
 
       Vulnerable build: {vuln_build}
       Patched build: {patched_build}
 
-      Produce a single unified report with these sections:
+      PRIMARY VULNERABILITY FUNCTION: {primary_function}
 
-      ## Executive Summary
-      2-3 sentences: what was patched, what class of bug, what is exploitable.
+      Produce a focused report with EXACTLY these sections:
 
-      ## Root Cause
-      Identify the PRIMARY vulnerable function(s). Quote the exact computation
-      or missing check that was patched. Explain the integer relationship.
+      ## Component
+      Name the affected binary and the primary vulnerable function.
 
-      ## Exploitation Primitive
-      What primitive does the bug give? (OOB write? arbitrary write?
-      info leak first? size of controllable overflow?)
+      ## Vulnerability Class
+      One CWE classification. (e.g., CWE-415 Double Free, CWE-416 Use-After-Free,
+      CWE-190 Integer Overflow, CWE-787 Out-of-Bounds Write)
 
-      ## Attack Surface & Trigger Path
-      Step-by-step: what syscall / IOCTL / file operation reaches the bug?
-      What input fields must be crafted? What state machine state?
+      ## Detailed Root Cause Analysis
+      Why was the original code wrong? Be PRECISE:
+      - Which variable was reused/clobbered/aliased? Name it.
+      - Which pointer went stale after free? Name the free site and stale use.
+      - Which computation overflowed/wrapped? Show the arithmetic.
+      - Which invariant was violated? Explain.
 
-      ## Patch Completeness
-      Are all variants fixed? Any bypass potential?
+      Quote the EXACT before/after code lines showing the fix.
+      This is the most important section — be specific.
 
-      ## High-Priority Functions (Ranked)
-      Table: function name | similarity | role | exploitation relevance score
+      ## Vulnerability Code Snippets
+      Show the exact vulnerable code (before patch) and the fixed code
+      (after patch) in fenced code blocks. Annotate what changed.
 
-      ## Recommended Next Steps for PoC Development
-      Ordered list of concrete actions to develop a proof-of-concept exploit.
+      ## Trigger Flow (Top-Down)
+      Exact syscall chain to reach the vulnerable code:
+      User-mode API → NtXxx syscall → IRP dispatch → CClass::Method →
+      ... → VulnerableFunction
+
+      ## Attack Vector
+      What primitive does the bug give? What can be corrupted?
+      What privilege level is needed? What's the impact?
+
+      ## Patch Description
+      What exactly does the patch change? Is the fix effective?
+      Are there residual bypass opportunities?
+
+      ## Fix Effectiveness
+      Does the fix completely address the vulnerability? Are there
+      conditions where the old code path is still reachable?
+
+      ## Confidence Assessment
+      Score 0.0-1.0. Deduct for:
+      - Missing pseudocode in the diff
+      - Multiple plausible root causes
+      - Feature-flag ambiguity
+      - Lack of concrete code evidence
+      Be HONEST about uncertainty.
+
+      ## Secondary Findings
+      Other changed functions that are DEFENSIVE HARDENING (not the bug).
+      One line each: function name — what hardening it adds.
 
       ---
       INDIVIDUAL ANALYSES:
@@ -193,9 +318,9 @@ prompts:
         "security_score": <integer 0-100>,
         "level": "<one of: NONE, LOW, MEDIUM, HIGH, CRITICAL>",
         "rationale": "<2-3 sentences explaining the score>",
-        "primary_function": "<name of the most likely vulnerable function>",
+        "primary_function": "<name of the actual vulnerable function>",
         "cwe": "<CWE-NNN>",
-        "exploitation_primitive": "<e.g. heap OOB write, arbitrary write>",
+        "exploitation_primitive": "<e.g. heap OOB write, double free, arbitrary write>",
         "confidence": "<LOW, MEDIUM, or HIGH>"
       }
 
@@ -204,6 +329,10 @@ prompts:
       - security_score 70-89  = strong evidence of exploitable bug
       - security_score 50-69  = moderate evidence, needs further analysis
       - security_score < 50   = likely non-security change or insufficient data
+
+      IMPORTANT: Be conservative. If the report identifies multiple possible
+      root causes without clear evidence for a single one, lower the score.
+      Honest uncertainty is better than false confidence.
 
       ---
       FINAL REPORT:
