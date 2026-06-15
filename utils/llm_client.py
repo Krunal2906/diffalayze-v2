@@ -669,8 +669,6 @@ def call_llm(
                             if ok and text:
                                 elapsed = time.time() - t0
                                 _track_call(p["label"], purpose, 0, 0, elapsed)
-                                elapsed = time.time() - t0
-                                _track_call(p["label"], purpose, 0, 0, elapsed)
                                 return text
             except Exception:
                 pass
